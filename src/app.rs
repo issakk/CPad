@@ -139,6 +139,11 @@ impl CpadApp {
     }
 
     fn handle_dialogs(&mut self, ui: &mut Ui<'_>) {
+        for key in ["open_file", "save_file", "open_folder"] {
+            if ui.file_dialog_outcome(key).is_some() {
+                self.focus_pending = true;
+            }
+        }
         if let Some(paths) = ui.file_dialog_result("open_file") {
             if let Some(path) = paths.first().cloned() {
                 self.open_path(&path);
@@ -319,6 +324,7 @@ impl CpadApp {
                     self.cache.remove(&path);
                     self.expanded.insert(path);
                 }
+                self.focus_pending = true;
                 ui.request_repaint();
             }
         }

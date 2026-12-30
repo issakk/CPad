@@ -230,11 +230,13 @@ impl ScintillaEditor {
     fn apply_style(&mut self, lang: &'static Lang, dark: bool, scale: f32) {
         let ed = self.ed;
         let font_size = ((11.0 * scale).round() as usize).max(8);
-        style::apply(ed, lang, dark, "Consolas", font_size);
 
-        // Lexilla folding needs the property enabled and the third margin set up.
+        // Set the lexer properties before applying the lexer so the first colourise
+        // already computes fold levels.
         send_pair(ed, SCI_SETPROPERTY, "fold", "1");
         send_pair(ed, SCI_SETPROPERTY, "fold.compact", "0");
+        style::apply(ed, lang, dark, "Consolas", font_size);
+
         ed.send(SCI_SETTABWIDTH, 4, 0);
         ed.send(SCI_SETINDENT, 4, 0);
         ed.send(SCI_SETUSETABS, 1, 0);
@@ -277,6 +279,8 @@ impl ScintillaEditor {
             ed.send(SCI_MARKERSETFORE, marker, palette.margin_fg as isize);
             ed.send(SCI_MARKERSETBACK, marker, palette.margin_bg as isize);
         }
+
+        ed.send(SCI_COLOURISE, 0, -1);
     }
 
     /// Replaces the document with `text` and resets the undo/save state.
