@@ -31,3 +31,81 @@ jobs:
           name: cpad-windows-x64
           path: target/release/cpad.exe
           if-no-files-found: error
+
+      - name: Capture UI snapshots
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ui-snapshot | Out-Null
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class Win32Snapshot {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left, Top, Right, Bottom; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
+          }
+          "@
+          $proc = Start-Process -FilePath (Resolve-Path 'target\release\cpad.exe') -PassThru
+          $hwnd = [IntPtr]::Zero
+          for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $proc.Refresh()
+            $hwnd = $proc.MainWindowHandle
+            if ($hwnd -ne [IntPtr]::Zero) { break }
+          }
+          if ($hwnd -eq [IntPtr]::Zero) { throw 'CPad main window did not appear' }
+          [Win32Snapshot]::ShowWindow($hwnd, 5) | Out-Null
+          [Win32Snapshot]::SetForegroundWindow($hwnd) | Out-Null
+          Start-Sleep -Seconds 2
+
+          function Save-Shot([string]$Name) {
+            $rect = New-Object Win32Snapshot+RECT
+            [Win32Snapshot]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+            $width = $rect.Right - $rect.Left
+            $height = $rect.Bottom - $rect.Top
+            $bmp = New-Object System.Drawing.Bitmap $width, $height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $hdc = $g.GetHdc()
+            [Win32Snapshot]::PrintWindow($hwnd, $hdc, 2) | Out-Null
+            $g.ReleaseHdc($hdc)
+            $g.Dispose()
+            $bmp.Save("ui-snapshot/$Name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+
+            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $full = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+            $fg = [System.Drawing.Graphics]::FromImage($full)
+            $fg.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+            $fg.Dispose()
+            $full.Save("ui-snapshot/$Name-screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $full.Dispose()
+          }
+
+          Save-Shot 'initial'
+          try {
+            $shell = New-Object -ComObject WScript.Shell
+            $shell.AppActivate($proc.Id) | Out-Null
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('%f')
+            Start-Sleep -Milliseconds 800
+            Save-Shot 'file-menu'
+          } catch {
+            Write-Host "Menu interaction skipped: $_"
+          }
+          $proc.CloseMainWindow() | Out-Null
+          Start-Sleep -Seconds 1
+          if (-not $proc.HasExited) { $proc.Kill() }
+
+      - name: Upload UI snapshots
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-snapshot
+          path: ui-snapshot/*.png
+          if-no-files-found: error
