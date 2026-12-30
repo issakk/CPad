@@ -449,8 +449,8 @@ impl ScintillaEditor {
             (SC_MARKNUM_FOLDEROPEN, SC_MARK_BOXMINUS),
         ];
         let palette = style::palette(dark);
-        ed.send(SCI_SETFOLDMARGINCOLOUR, palette.margin_bg as usize, 0);
-        ed.send(SCI_SETFOLDMARGINHICOLOUR, palette.margin_bg as usize, 0);
+        ed.send(SCI_SETFOLDMARGINCOLOUR, 1, palette.margin_bg as isize);
+        ed.send(SCI_SETFOLDMARGINHICOLOUR, 1, palette.margin_bg as isize);
         for (marker, symbol) in markers {
             ed.send(SCI_MARKERDEFINE, marker, symbol);
             ed.send(SCI_MARKERSETFORE, marker, palette.margin_fg as isize);

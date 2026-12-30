@@ -110,14 +110,21 @@ try {
     [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
     Start-Sleep -Milliseconds 300
 
+    # A long line should bring back the horizontal scrollbar.
+    [Win32Auto]::Click($hwnd, 600, 300)
+    Start-Sleep -Milliseconds 300
+    [System.Windows.Forms.SendKeys]::SendWait('x' * 200)
+    Start-Sleep -Milliseconds 600
+    Save-Shot 'long-line'
+
     # 设置 -> 外观 -> 深色
-    [Win32Auto]::Click($hwnd, 261, 14)
+    [Win32Auto]::Click($hwnd, 310, 14)
     Start-Sleep -Milliseconds 500
     Save-Shot 'settings-menu'
-    [Win32Auto]::MoveTo($hwnd, 300, 48)
+    [Win32Auto]::MoveTo($hwnd, 350, 49)
     Start-Sleep -Milliseconds 700
     Save-Shot 'settings-submenu'
-    [Win32Auto]::Click($hwnd, 500, 100)
+    [Win32Auto]::Click($hwnd, 540, 101)
     Start-Sleep -Milliseconds 900
     Save-Shot 'dark'
     [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
