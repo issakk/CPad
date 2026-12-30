@@ -128,6 +128,9 @@ try {
     Start-Sleep -Milliseconds 900
     Save-Shot 'dark'
     [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep -Milliseconds 400
+    Save-Shot 'dark-editor'
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
     Start-Sleep -Milliseconds 200
 }
 finally {

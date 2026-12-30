@@ -2303,7 +2303,10 @@ fn load_dir_cached(
             for item in read_dir {
                 let item = item.map_err(|error| error.to_string())?;
                 let path = item.path();
-                let is_dir = item.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                // Follow junctions and symlinks so directory links show as folders.
+                let is_dir = fs::metadata(&path)
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false);
                 let name = path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())

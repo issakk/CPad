@@ -41,3 +41,4 @@
 
 - 工作流：`.github/workflows/windows.yml`
 - 产物：`cpad-windows-x64`（`cpad.exe`，GUI 子系统，不显示控制台窗口）
+- 手动触发（`gh workflow run windows.yml`）时额外运行 `.github/scripts/capture-ui.ps1`，把界面截图上传为 `ui-snapshot` 产物供检查
