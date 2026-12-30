@@ -700,8 +700,8 @@ impl CpadApp {
         }
         if closing_active {
             self.sync_sidebar_to_active();
-            self.focus_pending = true;
         }
+        self.focus_pending = true;
         ui.request_repaint();
     }
 
@@ -830,15 +830,37 @@ impl CpadApp {
             self.find.status = "请输入查找内容".to_string();
             return;
         }
+        let query = self.find.query.clone();
         let replacement = self.find.replacement.clone();
         let regex = self.find.regex;
-        if !self.find_step(true) {
+        let flags = self.search_flags();
+        let current_matches = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            let (start, end) = editor.selection();
+            if start == end {
+                false
+            } else if regex {
+                editor.find_match(&query, flags, start, end) == Some((start, end))
+            } else {
+                let selected = editor.selected_text();
+                if self.find.match_case {
+                    selected == query
+                } else {
+                    selected.to_lowercase() == query.to_lowercase()
+                }
+            }
+        };
+        if !current_matches && !self.find_step(true) {
             return;
         }
         if let Some(editor) = self.editor.as_ref() {
             let (start, end) = editor.selection();
             editor.set_target(start, end);
             editor.replace_target(&replacement, regex);
+            let end = editor.target_end();
+            editor.select_range(end, end);
         }
         self.find_step(true);
         self.find.status = "已替换 1 处".to_string();
@@ -1354,8 +1376,8 @@ impl CpadApp {
                 });
                 ui.menu_separator();
                 let _ = ui.submenu("缩放").children(|ui| {
-                    menu_cmd(ui, "放大", None, Command::ZoomIn, commands);
-                    menu_cmd(ui, "缩小", None, Command::ZoomOut, commands);
+                    menu_cmd(ui, "放大", Some(Shortcut::command('=')), Command::ZoomIn, commands);
+                    menu_cmd(ui, "缩小", Some(Shortcut::command('-')), Command::ZoomOut, commands);
                     menu_cmd(
                         ui,
                         "还原默认大小",
@@ -2093,7 +2115,7 @@ fn language_items(
 ) {
     for &(label, fake) in items {
         let checked = languages::for_path(Path::new(fake)).name == current;
-        let mut item = ui.menu_item(label);
+        let item = ui.menu_item(label);
         if item.checked(checked).clicked() {
             commands.push(Command::SetLanguage(fake));
         }

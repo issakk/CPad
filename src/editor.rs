@@ -76,7 +76,6 @@ const SCI_GETSELECTIONEND: u32 = 2145;
 const SCI_SETSEL: u32 = 2160;
 const SCI_SCROLLCARET: u32 = 2169;
 const SCI_LENGTH: u32 = 2006;
-const SCI_GETDOCPOINTER: u32 = 2357;
 const SCI_SETDOCPOINTER: u32 = 2358;
 const SCI_CREATEDOCUMENT: u32 = 2375;
 const SCI_RELEASEDOCUMENT: u32 = 2377;
@@ -122,6 +121,7 @@ const WS_CLIPCHILDREN: isize = 0x0200_0000;
 
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSCHAR: u32 = 0x0106;
@@ -258,7 +258,7 @@ unsafe extern "system" fn editor_proc(
             }
             wake_ui();
         }
-        WM_KEYUP => {
+        WM_KEYUP | WM_SYSKEYUP => {
             SWALLOW_CHAR.store(false, Ordering::Relaxed);
             wake_ui();
         }
@@ -345,10 +345,6 @@ impl ScintillaEditor {
         };
         editor.apply_style(&languages::PLAIN, false, 1.0);
         Some(editor)
-    }
-
-    pub fn hwnd(&self) -> HWND {
-        self.ed.0
     }
 
     pub fn focus(&self) {
@@ -498,10 +494,6 @@ impl ScintillaEditor {
     pub fn use_document(&mut self, doc: isize) {
         self.ed.send(SCI_SETDOCPOINTER, 0, doc);
         self.styled = None;
-    }
-
-    pub fn current_document(&self) -> isize {
-        self.ed.send(SCI_GETDOCPOINTER, 0, 0)
     }
 
     /// Releases the shell's reference to a document that is no longer shown.
