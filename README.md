@@ -37,9 +37,7 @@
 
 ## 构建
 
-本地不要求编译，仓库通过 GitHub Actions 在 `windows-latest` 上构建：
+本项目不在本地编译，构建与校验统一通过 GitHub Actions 在 `windows-latest` 上完成：
 
 - 工作流：`.github/workflows/windows.yml`
 - 产物：`cpad-windows-x64`（`cpad.exe`，GUI 子系统，不显示控制台窗口）
-
-也可以在有 MSVC 工具链的 Windows 机器上执行 `cargo build --release`。
