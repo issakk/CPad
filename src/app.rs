@@ -1755,7 +1755,7 @@ impl CpadApp {
         }
     }
 
-    fn find_bar(&mut self, ui: &mut Ui<'_>, commands: &mut Vec<Command>) {
+    fn find_bar(&mut self, ui: &mut Ui<'_>, commands: &mut Vec<Command>, menu_open: bool) {
         let Some(mode) = self.find.mode else {
             return;
         };
@@ -1774,15 +1774,17 @@ impl CpadApp {
                         .placeholder(placeholder)
                         .small()
                         .mono()
-                        .autofocus()
                         .w_fill()
                         .response();
                     if response.changed() {
                         self.find.status.clear();
                     }
                     if self.find.focus_requested {
-                        ui.focus(&response);
-                        self.find.focus_requested = false;
+                        if response.focused() {
+                            self.find.focus_requested = false;
+                        } else if !menu_open {
+                            ui.focus(&response);
+                        }
                     }
                     if response.submitted() {
                         commands.push(match mode {
@@ -1885,10 +1887,11 @@ impl CpadApp {
         ui: &mut Ui<'_>,
         commands: &mut Vec<Command>,
         area_rect: &mut Option<Rect>,
+        menu_open: bool,
     ) {
         ui.column().w_fill().h_fill().children(|ui| {
             self.tab_bar(ui, commands);
-            self.find_bar(ui, commands);
+            self.find_bar(ui, commands, menu_open);
             if self.editor.is_some() {
                 let ((), area) = ui
                     .container(Style::column().w_fill().h_fill())
@@ -1975,11 +1978,11 @@ impl App for CpadApp {
                             self.sidebar(ui, &mut commands);
                         })
                         .second(|ui| {
-                            self.right_panel(ui, &mut commands, &mut area_rect);
+                            self.right_panel(ui, &mut commands, &mut area_rect, menu_open_now);
                         });
                     self.sidebar_width = width;
                 } else {
-                    self.right_panel(ui, &mut commands, &mut area_rect);
+                    self.right_panel(ui, &mut commands, &mut area_rect, menu_open_now);
                 }
             });
             ui.separator();
