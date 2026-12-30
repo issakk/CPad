@@ -495,7 +495,7 @@ impl App for CpadApp {
                 .py(6)
                 .gap(6)
                 .items_center()
-                .border_b(1, t.border)
+                .border(1, t.border)
                 .children(|ui| {
                     if ui
                         .button("新建")
@@ -558,7 +558,7 @@ impl App for CpadApp {
                 .py(4)
                 .gap(14)
                 .items_center()
-                .border_t(1, t.border)
+                .border(1, t.border)
                 .text_sm()
                 .muted()
                 .children(|ui| {
@@ -570,8 +570,6 @@ impl App for CpadApp {
                     ui.text(self.lang_name);
                     if self.modified {
                         ui.text("● 已修改");
-                    } else if self.focus_pending {
-                        ui.text("就绪");
                     } else {
                         ui.text("就绪");
                     }
