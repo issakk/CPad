@@ -131,6 +131,14 @@ try {
     [Win32Auto]::Click($hwnd, 720, 420)
     Start-Sleep -Milliseconds 600
     Save-Shot 'dark-editor'
+
+    # Toggle wrap and the folder panel from the toolbar while in dark mode.
+    [Win32Auto]::Click($hwnd, 380, 47)
+    Start-Sleep -Milliseconds 500
+    Save-Shot 'dark-wrap-on'
+    [Win32Auto]::Click($hwnd, 406, 47)
+    Start-Sleep -Milliseconds 500
+    Save-Shot 'dark-sidebar-hidden'
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
