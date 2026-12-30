@@ -74,6 +74,8 @@ struct Doc {
     id: usize,
     doc: isize,
     path: Option<PathBuf>,
+    /// Number shown for unsaved documents ("未命名 1", "未命名 2", ...).
+    untitled_no: usize,
     encoding: Encoding,
     saved_encoding: Encoding,
     /// A synthetic file name (e.g. "a.json") when the language was chosen manually.
@@ -128,6 +130,7 @@ pub struct CpadApp {
     docs: Vec<Doc>,
     active_id: usize,
     next_doc_id: usize,
+    next_untitled: usize,
     root: PathBuf,
     expanded: BTreeSet<PathBuf>,
     cache: HashMap<PathBuf, Rc<DirListing>>,
@@ -171,6 +174,7 @@ impl Default for CpadApp {
             docs: Vec::new(),
             active_id: 0,
             next_doc_id: 1,
+            next_untitled: 1,
             root,
             expanded: BTreeSet::new(),
             cache: HashMap::new(),
@@ -230,11 +234,16 @@ impl CpadApp {
     }
 
     fn doc_name(doc: &Doc) -> String {
-        doc.path
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名".to_string())
+        if let Some(path) = &doc.path {
+            if let Some(name) = path.file_name() {
+                return name.to_string_lossy().into_owned();
+            }
+        }
+        if doc.untitled_no > 0 {
+            format!("未命名 {}", doc.untitled_no)
+        } else {
+            "未命名".to_string()
+        }
     }
 
     fn display_title(&self) -> String {
@@ -261,6 +270,7 @@ impl CpadApp {
             Some(editor) => {
                 self.editor = Some(editor);
                 self.next_doc_id = 1;
+                self.next_untitled = 1;
                 if self
                     .add_new_document(ui, None, "", Encoding::Utf8, &languages::PLAIN)
                     .is_none()
@@ -294,10 +304,18 @@ impl CpadApp {
         editor.force_style(lang, dark, scale);
         let id = self.next_doc_id;
         self.next_doc_id += 1;
+        let untitled_no = if path.is_none() {
+            let number = self.next_untitled;
+            self.next_untitled += 1;
+            number
+        } else {
+            0
+        };
         self.docs.push(Doc {
             id,
             doc,
             path,
+            untitled_no,
             encoding,
             saved_encoding: encoding,
             lang_override: None,
@@ -1696,17 +1714,19 @@ impl CpadApp {
                 tool_button(ui, IconName::ZoomOut, "缩小", Command::ZoomOut, commands);
                 tool_button(ui, IconName::ZoomIn, "放大", Command::ZoomIn, commands);
                 ui.vertical_separator();
-                tool_button(
+                tool_toggle(
                     ui,
-                    IconName::AlignJustify,
+                    IconName::Text,
                     "自动换行",
+                    self.wrap,
                     Command::ToggleWrap,
                     commands,
                 );
-                tool_button(
+                tool_toggle(
                     ui,
                     IconName::Sidebar,
                     "显示/隐藏文件夹面板",
+                    self.sidebar_visible,
                     Command::ToggleSidebar,
                     commands,
                 );
@@ -1722,7 +1742,7 @@ impl CpadApp {
         ui.column()
             .w_fill()
             .h_fill()
-            .bg(t.surface)
+            .bg(t.muted.alpha(0.35))
             .children(|ui| {
                 let mut open_folder = false;
                 let mut refresh = false;
@@ -1868,6 +1888,7 @@ impl CpadApp {
         let mut closed = None;
         let _ = ui
             .tabs(&mut self.active_id, &items)
+            .line()
             .closable(&mut closed)
             .response();
         if self.active_id != before {
@@ -1953,15 +1974,17 @@ impl CpadApp {
                         }
                         ui.toggle(&mut self.find.match_case, "Aa")
                             .small()
+                            .outline()
                             .tooltip("区分大小写");
                         ui.toggle(&mut self.find.whole_word, "全词")
                             .small()
+                            .outline()
                             .tooltip("全字匹配");
                         ui.toggle(&mut self.find.regex, ".*")
                             .small()
+                            .outline()
                             .tooltip("正则表达式");
                     }
-                    ui.spacer();
                     if !self.find.status.is_empty() {
                         let color = if self.find.status_error {
                             t.danger
@@ -2053,7 +2076,10 @@ impl CpadApp {
             .active_index()
             .map(|idx| self.docs[idx].encoding.label())
             .unwrap_or("UTF-8");
-        let lang_name = self.current_lang().name;
+        let lang_name = match self.current_lang().name {
+            "Text" => "普通文本",
+            name => name,
+        };
         ui.row()
             .w_fill()
             .px(10)
@@ -2288,6 +2314,27 @@ fn tool_button(
         .clicked()
     {
         commands.push(command);
+    }
+}
+
+fn tool_toggle(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    tip: &str,
+    active: bool,
+    command: Command,
+    commands: &mut Vec<Command>,
+) {
+    if active {
+        let t = ui.theme();
+        ui.row()
+            .rounded(t.radius)
+            .bg(t.secondary)
+            .children(|ui| {
+                tool_button(ui, icon, tip, command, commands);
+            });
+    } else {
+        tool_button(ui, icon, tip, command, commands);
     }
 }
 
