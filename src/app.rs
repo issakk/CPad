@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2303,10 +2304,21 @@ fn load_dir_cached(
             for item in read_dir {
                 let item = item.map_err(|error| error.to_string())?;
                 let path = item.path();
-                // Follow junctions and symlinks so directory links show as folders.
-                let is_dir = fs::metadata(&path)
-                    .map(|metadata| metadata.is_dir())
-                    .unwrap_or(false);
+                // Follow junctions and symlinks so directory links show as folders, and skip
+                // hidden system reparse points (e.g. "Application Data") that Explorer hides.
+                let metadata = match fs::metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(_) => continue,
+                };
+                const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+                const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+                let attributes = metadata.file_attributes();
+                if attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
+                    == (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
+                {
+                    continue;
+                }
+                let is_dir = metadata.is_dir();
                 let name = path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())

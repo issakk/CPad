@@ -127,11 +127,10 @@ try {
     [Win32Auto]::Click($hwnd, 540, 101)
     Start-Sleep -Milliseconds 900
     Save-Shot 'dark'
-    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-    Start-Sleep -Milliseconds 400
+    # Click outside the open menu to dismiss it and bring the editor back.
+    [Win32Auto]::Click($hwnd, 720, 420)
+    Start-Sleep -Milliseconds 600
     Save-Shot 'dark-editor'
-    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-    Start-Sleep -Milliseconds 200
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
