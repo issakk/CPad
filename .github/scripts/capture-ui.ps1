@@ -79,6 +79,11 @@ try {
 
     Save-Shot 'initial'
 
+    # Fit the window inside the runner's 1024x768 screen so every control is visible.
+    [Win32Auto]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 1000, 710, 0x0004) | Out-Null
+    Start-Sleep -Milliseconds 800
+    Save-Shot 'initial-fit'
+
     # Open the File menu (in-window menu bar, client coordinates).
     [Win32Auto]::Click($hwnd, 25, 14)
     Start-Sleep -Milliseconds 500
@@ -104,6 +109,19 @@ try {
     Save-Shot 'replace-bar'
     [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
     Start-Sleep -Milliseconds 300
+
+    # 设置 -> 外观 -> 深色
+    [Win32Auto]::Click($hwnd, 261, 14)
+    Start-Sleep -Milliseconds 500
+    Save-Shot 'settings-menu'
+    [Win32Auto]::MoveTo($hwnd, 300, 48)
+    Start-Sleep -Milliseconds 700
+    Save-Shot 'settings-submenu'
+    [Win32Auto]::Click($hwnd, 500, 100)
+    Start-Sleep -Milliseconds 900
+    Save-Shot 'dark'
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep -Milliseconds 200
 }
 finally {
     if ($proc -and -not $proc.HasExited) {

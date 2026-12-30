@@ -1,5 +1,6 @@
 //! Scintilla child window embedded in the CPUI window.
 
+use std::cell::Cell;
 use std::ffi::CString;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -38,6 +39,9 @@ const SCI_LINEFROMPOSITION: u32 = 2166;
 const SCI_EMPTYUNDOBUFFER: u32 = 2175;
 const SCI_SETMARGINTYPEN: u32 = 2240;
 const SCI_SETMARGINWIDTHN: u32 = 2242;
+const SCI_SETSCROLLWIDTH: u32 = 2274;
+const SCI_SETFOLDMARGINCOLOUR: u32 = 2290;
+const SCI_SETFOLDMARGINHICOLOUR: u32 = 2291;
 const SCI_SETMARGINMASKN: u32 = 2244;
 const SCI_SETMARGINSENSITIVEN: u32 = 2246;
 const SCI_SETSCROLLWIDTHTRACKING: u32 = 2516;
@@ -309,6 +313,7 @@ pub struct ScintillaEditor {
     whitespace: bool,
     view_eol: bool,
     line_numbers: bool,
+    scroll_width_fit: Cell<Option<usize>>,
 }
 
 impl ScintillaEditor {
@@ -344,6 +349,7 @@ impl ScintillaEditor {
             whitespace: false,
             view_eol: false,
             line_numbers: true,
+            scroll_width_fit: Cell::new(None),
         };
         editor.apply_style(&languages::PLAIN, false, 1.0);
         Some(editor)
@@ -408,6 +414,8 @@ impl ScintillaEditor {
         ed.send(SCI_SETVIEWEOL, if self.view_eol { 1 } else { 0 }, 0);
         ed.send(SCI_SETCARETLINEVISIBLE, 1, 0);
         ed.send(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
+        ed.send(SCI_SETSCROLLWIDTH, 1, 0);
+        self.scroll_width_fit.set(Some(self.text_length()));
 
         self.apply_line_number_width();
 
@@ -441,6 +449,8 @@ impl ScintillaEditor {
             (SC_MARKNUM_FOLDEROPEN, SC_MARK_BOXMINUS),
         ];
         let palette = style::palette(dark);
+        ed.send(SCI_SETFOLDMARGINCOLOUR, palette.margin_bg as usize, 0);
+        ed.send(SCI_SETFOLDMARGINHICOLOUR, palette.margin_bg as usize, 0);
         for (marker, symbol) in markers {
             ed.send(SCI_MARKERDEFINE, marker, symbol);
             ed.send(SCI_MARKERSETFORE, marker, palette.margin_fg as isize);
@@ -462,6 +472,7 @@ impl ScintillaEditor {
 
     pub fn set_wrap(&mut self, wrap: bool) {
         self.wrap = wrap;
+        self.scroll_width_fit.set(None);
         self.ed.send(
             SCI_SETWRAPMODE,
             if wrap { msg::SC_WRAP_WORD } else { msg::SC_WRAP_NONE },
@@ -489,6 +500,7 @@ impl ScintillaEditor {
         let doc = self.ed.send(SCI_CREATEDOCUMENT, 0, 0);
         self.ed.send(SCI_SETDOCPOINTER, 0, doc);
         self.styled = None;
+        self.scroll_width_fit.set(None);
         doc
     }
 
@@ -496,6 +508,7 @@ impl ScintillaEditor {
     pub fn use_document(&mut self, doc: isize) {
         self.ed.send(SCI_SETDOCPOINTER, 0, doc);
         self.styled = None;
+        self.scroll_width_fit.set(None);
     }
 
     /// Releases the shell's reference to a document that is no longer shown.
@@ -525,6 +538,19 @@ impl ScintillaEditor {
         ed.send(SCI_SETSAVEPOINT, 0, 0);
         ed.send(SCI_COLOURISE, 0, -1);
         ed.send(SCI_GOTOPOS, 0, 0);
+        self.scroll_width_fit.set(None);
+    }
+
+    /// Fits the horizontal scroll range to the text. Scintilla starts with a 2000px
+    /// scroll width and only grows while tracking, which leaves a large empty range
+    /// (and a misleading scrollbar thumb) on short or empty documents.
+    pub fn fit_scroll_width(&self) {
+        let len = self.text_length();
+        if self.scroll_width_fit.get() == Some(len) {
+            return;
+        }
+        self.scroll_width_fit.set(Some(len));
+        self.ed.send(SCI_SETSCROLLWIDTH, 1, 0);
     }
 
     pub fn text(&self) -> String {
@@ -676,14 +702,17 @@ impl ScintillaEditor {
 
     pub fn zoom_in(&self) {
         self.ed.send(SCI_ZOOMIN, 0, 0);
+        self.scroll_width_fit.set(None);
     }
 
     pub fn zoom_out(&self) {
         self.ed.send(SCI_ZOOMOUT, 0, 0);
+        self.scroll_width_fit.set(None);
     }
 
     pub fn zoom_reset(&self) {
         self.ed.send(SCI_SETZOOM, 0, 0);
+        self.scroll_width_fit.set(None);
     }
 
     /// Searches for `query` inside `start..end`. Returns the match range in document positions.
