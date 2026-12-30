@@ -408,7 +408,7 @@ impl ScintillaEditor {
         style::apply(ed, lang, dark, "Consolas", font_size);
 
         // Muted gray line numbers that match the shell palette (Scintilla defaults to teal).
-        let line_number_fore = if dark { 0x00aa_a1_a1 } else { 0x00_7a_71_71 };
+        let line_number_fore = if dark { 0x00aaa1a1 } else { 0x007a7171 };
         ed.send(msg::SCI_STYLESETFORE, msg::STYLE_LINENUMBER, line_number_fore);
 
         // Native scrollbars follow the active explorer theme; switch it with the UI theme.

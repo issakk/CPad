@@ -1742,7 +1742,7 @@ impl CpadApp {
         ui.column()
             .w_fill()
             .h_fill()
-            .bg(t.muted.alpha(0.35))
+            .bg(t.muted.alpha(0.5))
             .children(|ui| {
                 let mut open_folder = false;
                 let mut refresh = false;
@@ -1980,7 +1980,7 @@ impl CpadApp {
                             .small()
                             .outline()
                             .tooltip("全字匹配");
-                        ui.toggle(&mut self.find.regex, ".*")
+                        ui.toggle(&mut self.find.regex, "正则")
                             .small()
                             .outline()
                             .tooltip("正则表达式");
