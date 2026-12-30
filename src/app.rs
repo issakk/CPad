@@ -734,6 +734,23 @@ impl CpadApp {
     }
 
     fn open_find(&mut self, mode: FindMode) {
+        if matches!(mode, FindMode::Find | FindMode::Replace) {
+            let selected = self.editor.as_ref().and_then(|editor| {
+                let (start, end) = editor.selection();
+                if start == end {
+                    return None;
+                }
+                let text = editor.selected_text();
+                if text.chars().count() <= 200 && !text.contains(['\r', '\n']) {
+                    Some(text)
+                } else {
+                    None
+                }
+            });
+            if let Some(text) = selected {
+                self.find.query = text;
+            }
+        }
         self.find.mode = Some(mode);
         self.find.status.clear();
         self.find.focus_requested = true;
