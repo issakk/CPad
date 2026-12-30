@@ -2310,9 +2310,13 @@ fn load_dir_cached(
                     Ok(metadata) => metadata,
                     Err(_) => continue,
                 };
+                let link_metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(_) => continue,
+                };
                 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
                 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-                let attributes = metadata.file_attributes();
+                let attributes = link_metadata.file_attributes();
                 if attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
                     == (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
                 {

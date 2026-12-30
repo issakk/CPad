@@ -9,11 +9,14 @@ use cpui::{Rect, Waker};
 use lbf_editor::languages::Lang;
 use lbf_editor::{Editor, languages, msg, style};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetWindowLongPtrW, SW_HIDE, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WNDPROC,
 };
+
+use windows::core::{PCWSTR, w};
 
 use crate::command::Command;
 
@@ -401,6 +404,16 @@ impl ScintillaEditor {
         send_pair(ed, SCI_SETPROPERTY, "fold", "1");
         send_pair(ed, SCI_SETPROPERTY, "fold.compact", "0");
         style::apply(ed, lang, dark, "Consolas", font_size);
+
+        // Native scrollbars follow the active explorer theme; switch it with the UI theme.
+        unsafe {
+            let theme = if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            };
+            let _ = SetWindowTheme(ed.0, theme, PCWSTR::null());
+        }
 
         ed.send(SCI_SETTABWIDTH, 4, 0);
         ed.send(SCI_SETINDENT, 4, 0);
