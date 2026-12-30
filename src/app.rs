@@ -312,6 +312,7 @@ impl CpadApp {
     fn sync_active(&mut self) {
         if let Some(editor) = self.editor.as_ref() {
             editor.fit_scroll_width();
+            editor.fit_line_number_width();
         }
         let stats = self.editor.as_ref().map(|editor| {
             let modified = editor.is_modified();

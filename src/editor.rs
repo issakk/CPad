@@ -316,6 +316,7 @@ pub struct ScintillaEditor {
     whitespace: bool,
     view_eol: bool,
     line_numbers: bool,
+    line_number_digits: Cell<usize>,
     scroll_width_fit: Cell<Option<usize>>,
 }
 
@@ -352,6 +353,7 @@ impl ScintillaEditor {
             whitespace: false,
             view_eol: false,
             line_numbers: true,
+            line_number_digits: Cell::new(0),
             scroll_width_fit: Cell::new(None),
         };
         editor.apply_style(&languages::PLAIN, false, 1.0);
@@ -475,12 +477,25 @@ impl ScintillaEditor {
 
     fn apply_line_number_width(&self) {
         let width = if self.line_numbers {
+            let digits = line_number_digits(self.line_count());
+            self.line_number_digits.set(digits);
+            let sample = "9".repeat(digits);
             self.ed
-                .send_str(msg::SCI_TEXTWIDTH, msg::STYLE_LINENUMBER, "_99999")
+                .send_str(msg::SCI_TEXTWIDTH, msg::STYLE_LINENUMBER, &sample)
         } else {
+            self.line_number_digits.set(0);
             0
         };
         self.ed.send(SCI_SETMARGINWIDTHN, 0, width);
+    }
+
+    /// Widens the line-number margin only when the line count gains a digit.
+    pub fn fit_line_number_width(&self) {
+        if self.line_numbers
+            && self.line_number_digits.get() != line_number_digits(self.line_count())
+        {
+            self.apply_line_number_width();
+        }
     }
 
     pub fn set_wrap(&mut self, wrap: bool) {
@@ -715,16 +730,19 @@ impl ScintillaEditor {
 
     pub fn zoom_in(&self) {
         self.ed.send(SCI_ZOOMIN, 0, 0);
+        self.apply_line_number_width();
         self.scroll_width_fit.set(None);
     }
 
     pub fn zoom_out(&self) {
         self.ed.send(SCI_ZOOMOUT, 0, 0);
+        self.apply_line_number_width();
         self.scroll_width_fit.set(None);
     }
 
     pub fn zoom_reset(&self) {
         self.ed.send(SCI_SETZOOM, 0, 0);
+        self.apply_line_number_width();
         self.scroll_width_fit.set(None);
     }
 
@@ -791,6 +809,17 @@ impl ScintillaEditor {
         self.applied_rect = Some(target);
         true
     }
+}
+
+/// Digits needed for line numbers in a document of `lines` lines (at least 2).
+fn line_number_digits(lines: usize) -> usize {
+    let mut digits = 1;
+    let mut n = lines.max(1);
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits.max(2)
 }
 
 /// Sends a Scintilla message whose two arguments are NUL-terminated strings.
