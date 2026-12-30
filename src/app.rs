@@ -3,8 +3,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use cpui::{
@@ -56,6 +58,11 @@ const LANG_CONFIG: &[(&str, &str)] = &[
     ("Diff", "a.diff"),
 ];
 
+/// Files larger than this are refused instead of being loaded into memory.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+type DirListing = Result<Vec<Entry>, String>;
+
 struct Entry {
     path: PathBuf,
     name: String,
@@ -68,8 +75,13 @@ struct Doc {
     path: Option<PathBuf>,
     encoding: Encoding,
     saved_encoding: Encoding,
-    lang_ext: Option<&'static str>,
+    /// A synthetic file name (e.g. "a.json") when the language was chosen manually.
+    lang_override: Option<&'static str>,
     modified: bool,
+    /// Selection anchor and caret remembered for this tab; Scintilla clears them
+    /// when switching documents.
+    sel_anchor: usize,
+    sel_caret: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,11 +94,13 @@ enum FindMode {
 struct FindBar {
     mode: Option<FindMode>,
     query: String,
+    goto_input: String,
     replacement: String,
     match_case: bool,
     whole_word: bool,
     regex: bool,
     status: String,
+    status_error: bool,
     focus_requested: bool,
 }
 
@@ -95,11 +109,13 @@ impl Default for FindBar {
         Self {
             mode: None,
             query: String::new(),
+            goto_input: String::new(),
             replacement: String::new(),
             match_case: false,
             whole_word: false,
             regex: false,
             status: String::new(),
+            status_error: false,
             focus_requested: false,
         }
     }
@@ -113,7 +129,7 @@ pub struct CpadApp {
     next_doc_id: usize,
     root: PathBuf,
     expanded: BTreeSet<PathBuf>,
-    cache: HashMap<PathBuf, Rc<Vec<Entry>>>,
+    cache: HashMap<PathBuf, Rc<DirListing>>,
     sidebar_selected: Option<PathBuf>,
     sidebar_visible: bool,
     toolbar_visible: bool,
@@ -122,8 +138,6 @@ pub struct CpadApp {
     column: usize,
     line_count: usize,
     eol: &'static str,
-    lang_name: &'static str,
-    encoding_label: &'static str,
     selection_chars: usize,
     overwrite: bool,
     find: FindBar,
@@ -139,6 +153,8 @@ pub struct CpadApp {
     focus_pending: bool,
     ui_focus_pending: bool,
     last_window_size: Option<(f32, f32)>,
+    save_all_pending: bool,
+    save_all_restore: Option<usize>,
 }
 
 impl Default for CpadApp {
@@ -164,9 +180,7 @@ impl Default for CpadApp {
             line: 0,
             column: 0,
             line_count: 1,
-            eol: "CRLF",
-            lang_name: "Text",
-            encoding_label: "UTF-8",
+            eol: "Windows (CR LF)",
             selection_chars: 0,
             overwrite: false,
             find: FindBar::default(),
@@ -182,6 +196,8 @@ impl Default for CpadApp {
             focus_pending: true,
             ui_focus_pending: false,
             last_window_size: None,
+            save_all_pending: false,
+            save_all_restore: None,
         }
     }
 }
@@ -192,7 +208,7 @@ impl CpadApp {
     }
 
     fn lang_for_doc(doc: &Doc) -> &'static Lang {
-        if let Some(fake) = doc.lang_ext {
+        if let Some(fake) = doc.lang_override {
             languages::for_path(Path::new(fake))
         } else if let Some(path) = &doc.path {
             languages::for_path(path)
@@ -234,37 +250,62 @@ impl CpadApp {
         let Ok(handle) = ui.window_handle() else {
             return;
         };
+        // The crate only builds on Windows, so the raw handle is always Win32.
         let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-            self.error = Some("CPad 仅支持 Windows。".to_string());
             return;
         };
         let hwnd = HWND(win32.hwnd.get() as *mut c_void);
         self.window = Some(hwnd);
-        let dark = ui.theme().is_dark();
-        let scale = ui.scale_factor();
         match ScintillaEditor::create(hwnd) {
-            Some(mut editor) => {
-                let doc = editor.new_document();
-                editor.load_text("");
-                editor.force_style(&languages::PLAIN, dark, scale);
-                self.docs.push(Doc {
-                    id: 1,
-                    doc,
-                    path: None,
-                    encoding: Encoding::Utf8,
-                    saved_encoding: Encoding::Utf8,
-                    lang_ext: None,
-                    modified: false,
-                });
-                self.active_id = 1;
-                self.next_doc_id = 2;
+            Some(editor) => {
                 self.editor = Some(editor);
+                self.next_doc_id = 1;
+                if self
+                    .add_new_document(ui, None, "", Encoding::Utf8, &languages::PLAIN)
+                    .is_none()
+                {
+                    self.editor = None;
+                    self.error = Some("无法初始化 Scintilla 编辑器。".to_string());
+                    return;
+                }
                 self.focus_pending = true;
             }
             None => {
                 self.error = Some("无法初始化 Scintilla 编辑器。".to_string());
             }
         }
+    }
+
+    /// Creates a fresh Scintilla document, styles it and registers it as the active tab.
+    fn add_new_document(
+        &mut self,
+        ui: &mut Ui<'_>,
+        path: Option<PathBuf>,
+        text: &str,
+        encoding: Encoding,
+        lang: &'static Lang,
+    ) -> Option<usize> {
+        let dark = ui.theme().is_dark();
+        let scale = ui.scale_factor();
+        let editor = self.editor.as_mut()?;
+        let doc = editor.new_document();
+        editor.load_text(text);
+        editor.force_style(lang, dark, scale);
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        self.docs.push(Doc {
+            id,
+            doc,
+            path,
+            encoding,
+            saved_encoding: encoding,
+            lang_override: None,
+            modified: false,
+            sel_anchor: 0,
+            sel_caret: 0,
+        });
+        self.active_id = id;
+        Some(id)
     }
 
     fn sync_active(&mut self) {
@@ -274,19 +315,47 @@ impl CpadApp {
             let line_count = editor.line_count();
             let eol = editor.eol_name();
             let overwrite = editor.overwrite();
-            let (start, end) = editor.selection();
+            let (sel_anchor, sel_caret) = editor.selection_anchor_caret();
+            let (start, end) = if sel_anchor <= sel_caret {
+                (sel_anchor, sel_caret)
+            } else {
+                (sel_caret, sel_anchor)
+            };
             let selection_chars = if start != end {
-                editor.selected_text().chars().count()
+                editor.selection_char_count(start, end)
             } else {
                 0
             };
-            (modified, line, column, line_count, eol, overwrite, selection_chars)
+            (
+                modified,
+                line,
+                column,
+                line_count,
+                eol,
+                overwrite,
+                selection_chars,
+                sel_anchor,
+                sel_caret,
+            )
         });
-        if let Some((modified, line, column, line_count, eol, overwrite, selection_chars)) = stats {
+        if let Some((
+            modified,
+            line,
+            column,
+            line_count,
+            eol,
+            overwrite,
+            selection_chars,
+            sel_anchor,
+            sel_caret,
+        )) = stats
+        {
             if let Some(idx) = self.active_index() {
                 let encoding_dirty = self.docs[idx].encoding != self.docs[idx].saved_encoding;
-                self.docs[idx].modified = modified || encoding_dirty;
-                self.encoding_label = self.docs[idx].encoding.label();
+                let doc = &mut self.docs[idx];
+                doc.modified = modified || encoding_dirty;
+                doc.sel_anchor = sel_anchor;
+                doc.sel_caret = sel_caret;
             }
             self.line = line;
             self.column = column;
@@ -295,7 +364,6 @@ impl CpadApp {
             self.overwrite = overwrite;
             self.selection_chars = selection_chars;
         }
-        self.lang_name = self.current_lang().name;
     }
 
     fn expand_to(&mut self, path: &Path) {
@@ -328,35 +396,26 @@ impl CpadApp {
         };
         let doc_ptr = self.docs[idx].doc;
         let lang = Self::lang_for_doc(&self.docs[idx]);
+        let sel_anchor = self.docs[idx].sel_anchor;
+        let sel_caret = self.docs[idx].sel_caret;
         let dark = ui.theme().is_dark();
         let scale = ui.scale_factor();
         if let Some(editor) = self.editor.as_mut() {
             editor.use_document(doc_ptr);
             editor.force_style(lang, dark, scale);
+            // Scintilla clears the selection on SCI_SETDOCPOINTER; restore this tab's caret.
+            editor.restore_selection(sel_anchor, sel_caret);
         }
     }
 
     fn new_document(&mut self, ui: &mut Ui<'_>) {
-        let dark = ui.theme().is_dark();
-        let scale = ui.scale_factor();
-        let Some(editor) = self.editor.as_mut() else {
+        self.sync_active();
+        if self
+            .add_new_document(ui, None, "", Encoding::Utf8, &languages::PLAIN)
+            .is_none()
+        {
             return;
-        };
-        let doc = editor.new_document();
-        editor.load_text("");
-        editor.force_style(&languages::PLAIN, dark, scale);
-        let id = self.next_doc_id;
-        self.next_doc_id += 1;
-        self.docs.push(Doc {
-            id,
-            doc,
-            path: None,
-            encoding: Encoding::Utf8,
-            saved_encoding: Encoding::Utf8,
-            lang_ext: None,
-            modified: false,
-        });
-        self.active_id = id;
+        }
         self.sidebar_selected = None;
         self.focus_pending = true;
     }
@@ -383,54 +442,47 @@ impl CpadApp {
             ui.request_repaint();
             return;
         }
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let (text, encoding) = match read_text_file(path) {
+            Ok(loaded) => loaded,
             Err(error) => {
                 self.show_error(&format!("无法打开文件：\n{}\n\n{}", path.display(), error));
                 return;
             }
         };
-        let (text, encoding) = Encoding::decode(&bytes);
-        let reuse = self
-            .active_index()
-            .is_some_and(|idx| self.docs[idx].path.is_none() && !self.docs[idx].modified);
-        let doc_id;
-        if reuse {
-            doc_id = self.active_id;
-        } else {
-            let Some(editor) = self.editor.as_mut() else {
-                return;
-            };
-            let doc = editor.new_document();
-            let id = self.next_doc_id;
-            self.next_doc_id += 1;
-            self.docs.push(Doc {
-                id,
-                doc,
-                path: None,
-                encoding: Encoding::Utf8,
-                saved_encoding: Encoding::Utf8,
-                lang_ext: None,
-                modified: false,
-            });
-            self.active_id = id;
-            doc_id = id;
-        }
         let lang = languages::for_path(path);
         let dark = ui.theme().is_dark();
         let scale = ui.scale_factor();
-        if let Some(editor) = self.editor.as_mut() {
-            editor.load_text(&text);
-            editor.force_style(lang, dark, scale);
+        let reuse = self
+            .active_index()
+            .is_some_and(|idx| self.docs[idx].path.is_none() && !self.docs[idx].modified);
+        if reuse {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.load_text(&text);
+                editor.force_style(lang, dark, scale);
+            }
+            if let Some(idx) = self.active_index() {
+                let doc = &mut self.docs[idx];
+                doc.path = Some(path.to_path_buf());
+                doc.encoding = encoding;
+                doc.saved_encoding = encoding;
+                doc.lang_override = None;
+                doc.modified = false;
+                doc.sel_anchor = 0;
+                doc.sel_caret = 0;
+            }
+        } else if self
+            .add_new_document(ui, Some(path.to_path_buf()), &text, encoding, lang)
+            .is_none()
+        {
+            return;
         }
-        if let Some(idx) = self.docs.iter().position(|doc| doc.id == doc_id) {
-            let doc = &mut self.docs[idx];
-            doc.path = Some(path.to_path_buf());
-            doc.encoding = encoding;
-            doc.saved_encoding = encoding;
-            doc.lang_ext = None;
-            doc.modified = false;
-        }
+        self.note_saved_path(path);
+        self.focus_pending = true;
+        ui.request_repaint();
+    }
+
+    /// Expands the sidebar to show `path` and refreshes its cached listing.
+    fn note_saved_path(&mut self, path: &Path) {
         if let Some(parent) = path.parent() {
             if !path.starts_with(&self.root) {
                 self.root = parent.to_path_buf();
@@ -442,8 +494,6 @@ impl CpadApp {
             self.cache.remove(parent);
         }
         self.sidebar_selected = Some(path.to_path_buf());
-        self.focus_pending = true;
-        ui.request_repaint();
     }
 
     fn ask_save_as(&mut self, ui: &mut Ui<'_>) {
@@ -476,16 +526,17 @@ impl CpadApp {
         }
     }
 
-    fn save_to_path(&mut self, path: &Path, ui: &mut Ui<'_>) {
+    /// Saves the active document to `path`. Returns whether the write succeeded.
+    fn save_to_path(&mut self, path: &Path, ui: &mut Ui<'_>) -> bool {
         let Some(idx) = self.active_index() else {
-            return;
+            return false;
         };
         let encoding = self.docs[idx].encoding;
         let text = match self.editor.as_ref() {
             Some(editor) => editor.text(),
-            None => return,
+            None => return false,
         };
-        match fs::write(path, encoding.encode(&text)) {
+        match write_atomic(path, &encoding.encode(&text)) {
             Ok(()) => {
                 if let Some(editor) = self.editor.as_ref() {
                     editor.set_savepoint();
@@ -497,79 +548,66 @@ impl CpadApp {
                     doc.modified = false;
                 }
                 self.focus_pending = true;
-                if let Some(parent) = path.parent() {
-                    if !path.starts_with(&self.root) {
-                        self.root = parent.to_path_buf();
-                        self.expanded.clear();
-                        self.cache.clear();
-                    } else {
-                        self.expand_to(path);
-                    }
-                    self.cache.remove(parent);
-                }
-                self.sidebar_selected = Some(path.to_path_buf());
+                self.note_saved_path(path);
                 ui.request_repaint();
+                true
             }
             Err(error) => {
                 self.show_error(&format!("无法保存文件：\n{}\n\n{}", path.display(), error));
+                false
             }
         }
     }
 
     fn save_all(&mut self, ui: &mut Ui<'_>) {
         self.sync_active();
-        let original_active = self.active_id;
-        let pending: Vec<(usize, PathBuf, Encoding)> = self
+        self.save_all_restore = Some(self.active_id);
+        self.save_all_pending = true;
+        let pending: Vec<(usize, PathBuf)> = self
             .docs
             .iter()
             .filter(|doc| doc.modified)
-            .filter_map(|doc| {
-                doc.path
-                    .clone()
-                    .map(|path| (doc.id, path, doc.encoding))
-            })
+            .filter_map(|doc| doc.path.clone().map(|path| (doc.id, path)))
             .collect();
-        for (id, path, encoding) in pending {
+        for (id, path) in pending {
             if !self.docs.iter().any(|doc| doc.id == id) {
                 continue;
             }
             self.active_id = id;
             self.activate_active(ui);
-            let text = match self.editor.as_ref() {
-                Some(editor) => editor.text(),
-                None => break,
-            };
-            match fs::write(&path, encoding.encode(&text)) {
-                Ok(()) => {
-                    if let Some(editor) = self.editor.as_ref() {
-                        editor.set_savepoint();
-                    }
-                    if let Some(idx) = self.docs.iter().position(|doc| doc.id == id) {
-                        let doc = &mut self.docs[idx];
-                        doc.saved_encoding = encoding;
-                        doc.modified = false;
-                    }
-                }
-                Err(error) => {
-                    self.show_error(&format!("无法保存文件：\n{}\n\n{}", path.display(), error));
-                }
-            }
+            self.save_to_path(&path, ui);
         }
-        let untitled = self
+        self.continue_save_all(ui);
+        ui.request_repaint();
+    }
+
+    /// Asks for a path for the next modified untitled document, or finishes the batch.
+    fn continue_save_all(&mut self, ui: &mut Ui<'_>) {
+        let next_untitled = self
             .docs
             .iter()
             .find(|doc| doc.modified && doc.path.is_none())
             .map(|doc| doc.id);
-        if let Some(id) = untitled {
+        if let Some(id) = next_untitled {
             self.active_id = id;
             self.activate_active(ui);
             self.ask_save_as(ui);
-        } else if self.docs.iter().any(|doc| doc.id == original_active) {
-            self.active_id = original_active;
-            self.activate_active(ui);
-            self.focus_pending = true;
+        } else {
+            self.finish_save_all(ui);
         }
-        ui.request_repaint();
+    }
+
+    /// Ends a Save All batch, restoring the tab that was active before it started.
+    fn finish_save_all(&mut self, ui: &mut Ui<'_>) {
+        self.save_all_pending = false;
+        if let Some(original) = self.save_all_restore.take() {
+            if self.docs.iter().any(|doc| doc.id == original) {
+                self.active_id = original;
+                self.activate_active(ui);
+                self.sync_sidebar_to_active();
+                self.focus_pending = true;
+            }
+        }
     }
 
     fn reload(&mut self, ui: &mut Ui<'_>) {
@@ -583,9 +621,8 @@ impl CpadApp {
         if self.docs[idx].modified && !self.confirm_discard_name(&Self::doc_name(&self.docs[idx])) {
             return;
         }
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let (text, encoding) = Encoding::decode(&bytes);
+        match read_text_file(&path) {
+            Ok((text, encoding)) => {
                 let lang = Self::lang_for_doc(&self.docs[idx]);
                 let dark = ui.theme().is_dark();
                 let scale = ui.scale_factor();
@@ -598,6 +635,8 @@ impl CpadApp {
                     doc.encoding = encoding;
                     doc.saved_encoding = encoding;
                     doc.modified = false;
+                    doc.sel_anchor = 0;
+                    doc.sel_caret = 0;
                 }
                 self.focus_pending = true;
                 ui.request_repaint();
@@ -662,26 +701,12 @@ impl CpadApp {
         let closing_active = self.active_id == id;
         if closing_active {
             if self.docs.len() == 1 {
-                let dark = ui.theme().is_dark();
-                let scale = ui.scale_factor();
-                let Some(editor) = self.editor.as_mut() else {
+                if self
+                    .add_new_document(ui, None, "", Encoding::Utf8, &languages::PLAIN)
+                    .is_none()
+                {
                     return;
-                };
-                let doc = editor.new_document();
-                editor.load_text("");
-                editor.force_style(&languages::PLAIN, dark, scale);
-                let new_id = self.next_doc_id;
-                self.next_doc_id += 1;
-                self.docs.push(Doc {
-                    id: new_id,
-                    doc,
-                    path: None,
-                    encoding: Encoding::Utf8,
-                    saved_encoding: Encoding::Utf8,
-                    lang_ext: None,
-                    modified: false,
-                });
-                self.active_id = new_id;
+                }
             } else {
                 let neighbor = if idx + 1 < self.docs.len() {
                     self.docs[idx + 1].id
@@ -719,6 +744,7 @@ impl CpadApp {
     }
 
     fn switch_tab(&mut self, delta: isize, ui: &mut Ui<'_>) {
+        self.sync_active();
         if self.docs.len() <= 1 {
             return;
         }
@@ -731,6 +757,16 @@ impl CpadApp {
         self.activate_active(ui);
         self.sync_sidebar_to_active();
         self.focus_pending = true;
+    }
+
+    fn set_find_status(&mut self, text: impl Into<String>, error: bool) {
+        self.find.status = text.into();
+        self.find.status_error = error;
+    }
+
+    fn clear_find_status(&mut self) {
+        self.find.status.clear();
+        self.find.status_error = false;
     }
 
     fn open_find(&mut self, mode: FindMode) {
@@ -752,10 +788,10 @@ impl CpadApp {
             }
         }
         self.find.mode = Some(mode);
-        self.find.status.clear();
+        self.clear_find_status();
         self.find.focus_requested = true;
         if mode == FindMode::Goto {
-            self.find.query.clear();
+            self.find.goto_input.clear();
         }
         self.focus_pending = false;
         self.ui_focus_pending = true;
@@ -784,6 +820,10 @@ impl CpadApp {
                 _ => FindMode::Find,
             };
             self.open_find(mode);
+            return false;
+        }
+        if query.contains('\0') {
+            self.set_find_status("查找内容不能包含空字符", true);
             return false;
         }
         let flags = self.search_flags();
@@ -830,11 +870,11 @@ impl CpadApp {
             if let Some(editor) = self.editor.as_ref() {
                 editor.select_range(start, end);
             }
-            self.find.status.clear();
+            self.clear_find_status();
             true
         } else {
             if self.find.mode.is_some() {
-                self.find.status = "未找到匹配项".to_string();
+                self.set_find_status("未找到匹配项", true);
             } else {
                 self.show_error(&format!("找不到“{query}”"));
             }
@@ -844,7 +884,11 @@ impl CpadApp {
 
     fn replace_one(&mut self) {
         if self.find.query.is_empty() {
-            self.find.status = "请输入查找内容".to_string();
+            self.set_find_status("请输入查找内容", true);
+            return;
+        }
+        if self.find.query.contains('\0') || self.find.replacement.contains('\0') {
+            self.set_find_status("查找或替换内容不能包含空字符", true);
             return;
         }
         let query = self.find.query.clone();
@@ -872,20 +916,38 @@ impl CpadApp {
         if !current_matches && !self.find_step(true) {
             return;
         }
-        if let Some(editor) = self.editor.as_ref() {
+        let replaced = if let Some(editor) = self.editor.as_ref() {
             let (start, end) = editor.selection();
             editor.set_target(start, end);
-            editor.replace_target(&replacement, regex);
-            let end = editor.target_end();
-            editor.select_range(end, end);
+            if editor.replace_target(&replacement, regex).is_some() {
+                let end = editor.target_end();
+                editor.select_range(end, end);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !replaced {
+            self.set_find_status("替换失败", true);
+            return;
         }
-        self.find_step(true);
-        self.find.status = "已替换 1 处".to_string();
+        let more = self.find_step(true);
+        if more {
+            self.set_find_status("已替换 1 处", false);
+        } else {
+            self.set_find_status("已替换 1 处，已到末尾", false);
+        }
     }
 
     fn replace_all(&mut self) {
         if self.find.query.is_empty() {
-            self.find.status = "请输入查找内容".to_string();
+            self.set_find_status("请输入查找内容", true);
+            return;
+        }
+        if self.find.query.contains('\0') || self.find.replacement.contains('\0') {
+            self.set_find_status("查找或替换内容不能包含空字符", true);
             return;
         }
         let query = self.find.query.clone();
@@ -901,7 +963,9 @@ impl CpadApp {
                     break;
                 };
                 editor.set_target(start, end);
-                editor.replace_target(&replacement, regex);
+                if editor.replace_target(&replacement, regex).is_none() {
+                    break;
+                }
                 count += 1;
                 let new_end = editor.target_end();
                 if start == end {
@@ -914,11 +978,11 @@ impl CpadApp {
                 }
             }
         }
-        self.find.status = if count > 0 {
-            format!("已替换 {count} 处")
+        if count > 0 {
+            self.set_find_status(format!("已替换 {count} 处"), false);
         } else {
-            "未找到匹配项".to_string()
-        };
+            self.set_find_status("未找到匹配项", true);
+        }
     }
 
     fn run_command(&mut self, command: Command, ui: &mut Ui<'_>) {
@@ -953,7 +1017,19 @@ impl CpadApp {
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| path.clone());
-                    let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                    let explorer = std::env::var_os("SystemRoot")
+                        .map(|root| PathBuf::from(root).join("explorer.exe"))
+                        .filter(|exe| exe.is_file())
+                        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+                    if let Err(error) =
+                        std::process::Command::new(&explorer).arg(&folder).spawn()
+                    {
+                        self.show_error(&format!(
+                            "无法打开文件夹：\n{}\n\n{}",
+                            folder.display(),
+                            error
+                        ));
+                    }
                 }
                 self.focus_pending = true;
             }
@@ -985,7 +1061,7 @@ impl CpadApp {
             Command::ReplaceAll => self.replace_all(),
             Command::GotoLine => self.open_find(FindMode::Goto),
             Command::GotoLineSubmit => {
-                let input = self.find.query.trim().to_string();
+                let input = self.find.goto_input.trim().to_string();
                 match input.parse::<usize>() {
                     Ok(number) if number >= 1 => {
                         let count = self
@@ -994,24 +1070,24 @@ impl CpadApp {
                             .map(|editor| editor.line_count())
                             .unwrap_or(0);
                         if number > count {
-                            self.find.status = "行号超出范围".to_string();
+                            self.set_find_status("行号超出范围", true);
                         } else {
                             if let Some(editor) = self.editor.as_ref() {
                                 editor.goto_line(number - 1);
                             }
                             self.find.mode = None;
-                            self.find.status.clear();
+                            self.clear_find_status();
                             self.focus_pending = true;
                         }
                     }
                     _ => {
-                        self.find.status = "请输入有效的行号".to_string();
+                        self.set_find_status("无效的行号", true);
                     }
                 }
             }
             Command::CloseFindBar => {
                 self.find.mode = None;
-                self.find.status.clear();
+                self.clear_find_status();
                 self.ui_focus_pending = false;
                 self.focus_pending = true;
             }
@@ -1073,20 +1149,18 @@ impl CpadApp {
             Command::SetEncoding(encoding) => {
                 if let Some(idx) = self.active_index() {
                     self.docs[idx].encoding = encoding;
-                    self.encoding_label = encoding.label();
                 }
                 self.focus_pending = true;
             }
             Command::SetLanguage(fake) => {
                 if let Some(idx) = self.active_index() {
-                    self.docs[idx].lang_ext = Some(fake);
+                    self.docs[idx].lang_override = Some(fake);
                     let lang = languages::for_path(Path::new(fake));
                     let dark = ui.theme().is_dark();
                     let scale = ui.scale_factor();
                     if let Some(editor) = self.editor.as_mut() {
                         editor.force_style(lang, dark, scale);
                     }
-                    self.lang_name = lang.name;
                 }
                 self.focus_pending = true;
             }
@@ -1102,19 +1176,7 @@ impl CpadApp {
                 self.focus_pending = true;
             }
             Command::Shortcuts => {
-                self.show_error(
-                    "常用快捷键\n\n\
-                     新建 Ctrl+N    打开 Ctrl+O    保存 Ctrl+S\n\
-                     另存为 Ctrl+Alt+S    保存全部 Ctrl+Shift+S\n\
-                     关闭标签页 Ctrl+W    关闭全部 Ctrl+Shift+W\n\
-                     撤销 Ctrl+Z    重做 Ctrl+Y    全选 Ctrl+A\n\
-                     复制当前行 Ctrl+D    删除当前行 Ctrl+L\n\
-                     上移当前行 Ctrl+Shift+↑    下移当前行 Ctrl+Shift+↓\n\
-                     查找 Ctrl+F    替换 Ctrl+H    下一个 F3    上一个 Shift+F3\n\
-                     转到行 Ctrl+G    放大 Ctrl+=    缩小 Ctrl+-\n\
-                     下一个标签页 Ctrl+Tab    上一个标签页 Ctrl+Shift+Tab\n\
-                     全屏 F11    重新载入 Ctrl+R",
-                );
+                self.show_error(&shortcuts_help());
                 self.focus_pending = true;
             }
         }
@@ -1141,24 +1203,44 @@ impl CpadApp {
                 self.focus_pending = true;
             }
         }
-        if let Some(paths) = ui.file_dialog_result("open_file") {
-            if let Some(path) = paths.first().cloned() {
-                self.open_path(&path, ui);
-                ui.request_repaint();
-            }
+        if let Some(path) = ui
+            .file_dialog_result("open_file")
+            .and_then(|paths| paths.first().cloned())
+        {
+            self.open_path(&path, ui);
+            ui.request_repaint();
         }
-        if let Some(paths) = ui.file_dialog_result("save_file") {
-            if let Some(path) = paths.first().cloned() {
-                self.save_to_path(&path, ui);
+        if let Some(path) = ui
+            .file_dialog_result("save_file")
+            .and_then(|paths| paths.first().cloned())
+        {
+            let saved = self.save_to_path(&path, ui);
+            if self.save_all_pending {
+                if saved {
+                    self.continue_save_all(ui);
+                } else {
+                    self.finish_save_all(ui);
+                }
             }
+        } else if self.save_all_pending && ui.file_dialog_outcome("save_file").is_some() {
+            // The Save As dialog closed without a path (cancelled or unavailable).
+            self.finish_save_all(ui);
         }
-        if let Some(paths) = ui.file_dialog_result("open_folder") {
-            if let Some(path) = paths.first().cloned() {
+        if let Some(path) = ui
+            .file_dialog_result("open_folder")
+            .and_then(|paths| paths.first().cloned())
+        {
+            if path.is_dir() {
                 self.root = path;
                 self.expanded.clear();
                 self.cache.clear();
                 self.sidebar_selected = None;
                 ui.request_repaint();
+            } else {
+                self.show_error(&format!(
+                    "无法打开文件夹：\n{}\n\n不是有效的文件夹。",
+                    path.display()
+                ));
             }
         }
     }
@@ -1175,6 +1257,7 @@ impl CpadApp {
             .map(|idx| self.docs[idx].encoding)
             .unwrap_or(Encoding::Utf8);
         let lang_name = self.current_lang().name;
+        let lang_key = self.active_index().and_then(|idx| self.docs[idx].lang_override);
         let multi_tab = self.docs.len() > 1;
 
         ui.menu_bar().children(|ui| {
@@ -1469,16 +1552,16 @@ impl CpadApp {
                 *menu_open = true;
                 ui.menu_label("文档语言");
                 let _ = ui.submenu("常用").children(|ui| {
-                    language_items(ui, LANG_COMMON, lang_name, commands);
+                    language_items(ui, LANG_COMMON, lang_name, lang_key, commands);
                 });
                 let _ = ui.submenu("标记与数据").children(|ui| {
-                    language_items(ui, LANG_MARKUP, lang_name, commands);
+                    language_items(ui, LANG_MARKUP, lang_name, lang_key, commands);
                 });
                 let _ = ui.submenu("脚本").children(|ui| {
-                    language_items(ui, LANG_SCRIPT, lang_name, commands);
+                    language_items(ui, LANG_SCRIPT, lang_name, lang_key, commands);
                 });
                 let _ = ui.submenu("配置与构建").children(|ui| {
-                    language_items(ui, LANG_CONFIG, lang_name, commands);
+                    language_items(ui, LANG_CONFIG, lang_name, lang_key, commands);
                 });
             });
 
@@ -1704,39 +1787,59 @@ impl CpadApp {
                 ui.separator();
 
                 let root_entries = load_dir_cached(&mut self.cache, &root);
-                if root_entries.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .py(28)
-                        .gap(6)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Folder)
-                                .size(28)
-                                .text_color(t.muted_foreground);
-                            ui.text("此文件夹为空").text_sm().muted();
-                        });
-                } else {
-                    let expanded_snapshot = self.expanded.clone();
-                    let cache = &mut self.cache;
-                    let selected = &mut self.sidebar_selected;
-                    let expanded = &mut self.expanded;
-                    let mut open_file = None;
-                    ui.scroll().w_fill().h_fill().p(4).children(|ui| {
-                        ui.tree(selected)
-                            .expanded(expanded)
-                            .children(|tree| {
-                                build_tree(
-                                    tree,
-                                    &root,
-                                    cache,
-                                    &expanded_snapshot,
-                                    &mut open_file,
-                                );
+                match root_entries.as_ref() {
+                    Err(message) => {
+                        let message = message.clone();
+                        ui.column()
+                            .w_fill()
+                            .px(10)
+                            .py(28)
+                            .gap(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("无法读取文件夹").text_sm().muted();
+                                ui.text(message)
+                                    .text_sm()
+                                    .muted()
+                                    .truncate()
+                                    .w_fill();
                             });
-                    });
-                    if let Some(path) = open_file {
-                        commands.push(Command::OpenPath(path));
+                    }
+                    Ok(entries) if entries.is_empty() => {
+                        ui.column()
+                            .w_fill()
+                            .py(28)
+                            .gap(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Folder)
+                                    .size(28)
+                                    .text_color(t.muted_foreground);
+                                ui.text("此文件夹为空").text_sm().muted();
+                            });
+                    }
+                    Ok(_) => {
+                        let expanded_snapshot = self.expanded.clone();
+                        let cache = &mut self.cache;
+                        let selected = &mut self.sidebar_selected;
+                        let expanded = &mut self.expanded;
+                        let mut open_file = None;
+                        ui.scroll().w_fill().h_fill().p(4).children(|ui| {
+                            ui.tree(selected)
+                                .expanded(expanded)
+                                .children(|tree| {
+                                    build_tree(
+                                        tree,
+                                        &root,
+                                        cache,
+                                        &expanded_snapshot,
+                                        &mut open_file,
+                                    );
+                                });
+                        });
+                        if let Some(path) = open_file {
+                            commands.push(Command::OpenPath(path));
+                        }
                     }
                 }
             });
@@ -1765,7 +1868,9 @@ impl CpadApp {
         if self.active_id != before {
             self.activate_active(ui);
             self.sync_sidebar_to_active();
+            self.sync_active();
             self.focus_pending = true;
+            ui.request_repaint();
         }
         if let Some(id) = closed {
             commands.push(Command::CloseTabId(id));
@@ -1786,15 +1891,20 @@ impl CpadApp {
             .children(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     let placeholder = if mode == FindMode::Goto { "行号" } else { "查找" };
+                    let input = if mode == FindMode::Goto {
+                        &mut self.find.goto_input
+                    } else {
+                        &mut self.find.query
+                    };
                     let response = ui
-                        .text_input(&mut self.find.query)
+                        .text_input(input)
                         .placeholder(placeholder)
                         .small()
                         .mono()
                         .w_fill()
                         .response();
                     if response.changed() {
-                        self.find.status.clear();
+                        self.clear_find_status();
                     }
                     if self.find.focus_requested {
                         if response.focused() {
@@ -1848,10 +1958,11 @@ impl CpadApp {
                     }
                     ui.spacer();
                     if !self.find.status.is_empty() {
-                        let error = self.find.status.contains("未找到")
-                            || self.find.status.contains("无效")
-                            || self.find.status.contains("超出");
-                        let color = if error { t.danger } else { t.muted_foreground };
+                        let color = if self.find.status_error {
+                            t.danger
+                        } else {
+                            t.muted_foreground
+                        };
                         ui.text(&self.find.status).text_sm().text_color(color);
                     }
                     if ui
@@ -1915,20 +2026,29 @@ impl CpadApp {
                     .children_with_response(|_| {});
                 *area_rect = Some(area.rect());
             } else {
-                let message = self.error.as_deref().unwrap_or("正在初始化编辑器...");
+                let failed = self.error.is_some();
+                let message = self
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "正在初始化编辑器...".to_string());
                 ui.column().fill().center().children(|ui| {
                     ui.text(message);
+                    if failed && ui.button("重试").small().clicked() {
+                        self.error = None;
+                        self.focus_pending = true;
+                        ui.request_repaint();
+                    }
                 });
             }
         });
     }
 
     fn status_bar(&self, ui: &mut Ui<'_>) {
-        let eol = match self.eol {
-            "LF" => "Unix (LF)",
-            "CR" => "Macintosh (CR)",
-            _ => "Windows (CR LF)",
-        };
+        let encoding = self
+            .active_index()
+            .map(|idx| self.docs[idx].encoding.label())
+            .unwrap_or("UTF-8");
+        let lang_name = self.current_lang().name;
         ui.row()
             .w_fill()
             .px(10)
@@ -1944,10 +2064,10 @@ impl CpadApp {
                     ui.text(format_args!("选择 {}", self.selection_chars));
                 }
                 ui.spacer();
-                ui.text(eol);
-                ui.text(self.encoding_label);
+                ui.text(self.eol);
+                ui.text(encoding);
                 ui.text(if self.overwrite { "OVR" } else { "INS" });
-                ui.text(self.lang_name);
+                ui.text(lang_name);
             });
     }
 }
@@ -2131,10 +2251,14 @@ fn language_items(
     ui: &mut Ui<'_>,
     items: &[(&str, &'static str)],
     current: &str,
+    selected_key: Option<&'static str>,
     commands: &mut Vec<Command>,
 ) {
     for &(label, fake) in items {
-        let checked = languages::for_path(Path::new(fake)).name == current;
+        let checked = match selected_key {
+            Some(key) => key == fake,
+            None => languages::for_path(Path::new(fake)).name == current,
+        };
         let item = ui.menu_item(label);
         if item.checked(checked).clicked() {
             commands.push(Command::SetLanguage(fake));
@@ -2163,46 +2287,53 @@ fn tool_button(
 }
 
 fn load_dir_cached(
-    cache: &mut HashMap<PathBuf, Rc<Vec<Entry>>>,
+    cache: &mut HashMap<PathBuf, Rc<DirListing>>,
     dir: &Path,
-) -> Rc<Vec<Entry>> {
-    if let Some(entries) = cache.get(dir) {
-        return entries.clone();
+) -> Rc<DirListing> {
+    if let Some(listing) = cache.get(dir) {
+        return listing.clone();
     }
-    let mut entries = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(dir) {
-        for item in read_dir.flatten() {
-            let path = item.path();
-            let is_dir = item.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            entries.push(Entry { path, name, is_dir });
-        }
-    }
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-    });
-    let entries = Rc::new(entries);
-    cache.insert(dir.to_path_buf(), entries.clone());
-    entries
+    let listing = fs::read_dir(dir)
+        .map_err(|error| error.to_string())
+        .and_then(|read_dir| {
+            let mut entries = Vec::new();
+            for item in read_dir {
+                let item = item.map_err(|error| error.to_string())?;
+                let path = item.path();
+                let is_dir = item.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                entries.push(Entry { path, name, is_dir });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+            });
+            Ok(entries)
+        });
+    let listing = Rc::new(listing);
+    cache.insert(dir.to_path_buf(), listing.clone());
+    listing
 }
 
 fn build_tree(
     tree: &mut TreeUi<'_, '_, PathBuf>,
     dir: &Path,
-    cache: &mut HashMap<PathBuf, Rc<Vec<Entry>>>,
+    cache: &mut HashMap<PathBuf, Rc<DirListing>>,
     expanded: &BTreeSet<PathBuf>,
     open_file: &mut Option<PathBuf>,
 ) {
     let entries = load_dir_cached(cache, dir);
+    let Ok(entries) = &*entries else {
+        return;
+    };
     for entry in entries.iter() {
         let path = entry.path.clone();
         if entry.is_dir {
@@ -2271,4 +2402,115 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Reads and decodes a text file, refusing oversized, binary or lossy files so
+/// that saving can never silently replace the original bytes.
+fn read_text_file(path: &Path) -> Result<(String, Encoding), String> {
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "文件过大（{} MB），最大支持 {} MB。",
+            metadata.len() / (1024 * 1024),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let decoded = Encoding::decode(&bytes);
+    if decoded.lossy {
+        return Err(
+            "文件不是受支持的 UTF-8/UTF-16 编码（可能是 ANSI/GBK 或二进制文件），\
+             已拒绝打开以免保存时破坏原文件。"
+                .to_string(),
+        );
+    }
+    Ok((decoded.text, decoded.encoding))
+}
+
+/// Writes `bytes` to a temporary file in the destination directory and renames it
+/// over `path`, so a failed write never truncates the existing file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let existing_permissions = match fs::metadata(path) {
+        Ok(metadata) => {
+            if metadata.permissions().readonly() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "目标文件为只读",
+                ));
+            }
+            Some(metadata.permissions())
+        }
+        Err(_) => None,
+    };
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cpad".to_string());
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = directory.join(format!(
+        ".{file_name}.cpad-{}-{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        if let Some(permissions) = existing_permissions {
+            let _ = fs::set_permissions(path, permissions);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("新建", "Ctrl+N"),
+    ("打开", "Ctrl+O"),
+    ("保存", "Ctrl+S"),
+    ("另存为", "Ctrl+Alt+S"),
+    ("保存全部", "Ctrl+Shift+S"),
+    ("关闭标签页", "Ctrl+W"),
+    ("关闭全部", "Ctrl+Shift+W"),
+    ("重新载入", "Ctrl+R"),
+    ("撤销", "Ctrl+Z"),
+    ("重做", "Ctrl+Y"),
+    ("全选", "Ctrl+A"),
+    ("复制当前行", "Ctrl+D"),
+    ("删除当前行", "Ctrl+L"),
+    ("转置行", "Ctrl+T"),
+    ("上移当前行", "Ctrl+Shift+↑"),
+    ("下移当前行", "Ctrl+Shift+↓"),
+    ("转为大写", "Ctrl+Shift+U"),
+    ("转为小写", "Ctrl+U"),
+    ("查找", "Ctrl+F"),
+    ("替换", "Ctrl+H"),
+    ("查找下一个", "F3"),
+    ("查找上一个", "Shift+F3"),
+    ("转到行", "Ctrl+G"),
+    ("放大", "Ctrl+="),
+    ("缩小", "Ctrl+-"),
+    ("还原", "Ctrl+0"),
+    ("下一个标签页", "Ctrl+Tab"),
+    ("上一个标签页", "Ctrl+Shift+Tab"),
+    ("全屏", "F11"),
+];
+
+fn shortcuts_help() -> String {
+    let mut out = String::from("常用快捷键\n\n");
+    for chunk in SHORTCUTS.chunks(3) {
+        let row: Vec<String> = chunk
+            .iter()
+            .map(|(name, keys)| format!("{name} {keys}"))
+            .collect();
+        out.push_str(&row.join("    "));
+        out.push('\n');
+    }
+    out
 }

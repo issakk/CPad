@@ -19,6 +19,7 @@ use crate::command::Command;
 // Scintilla messages not all re-exported by lbf-editor's small msg module.
 const SCI_SETSAVEPOINT: u32 = 2014;
 const SCI_GETCURRENTPOS: u32 = 2008;
+const SCI_GETANCHOR: u32 = 2009;
 const SCI_GOTOPOS: u32 = 2025;
 const SCI_GOTOLINE: u32 = 2024;
 const SCI_GETEOLMODE: u32 = 2030;
@@ -64,6 +65,7 @@ const SCI_UPPERCASE: u32 = 2341;
 const SCI_LOWERCASE: u32 = 2340;
 const SCI_TAB: u32 = 2327;
 const SCI_BACKTAB: u32 = 2328;
+const SCI_COUNTCHARACTERS: u32 = 2633;
 const SCI_ZOOMIN: u32 = 2333;
 const SCI_ZOOMOUT: u32 = 2334;
 const SCI_SETZOOM: u32 = 2373;
@@ -557,10 +559,10 @@ impl ScintillaEditor {
 
     pub fn eol_name(&self) -> &'static str {
         match self.ed.send(SCI_GETEOLMODE, 0, 0) {
-            0 => "CRLF",
-            1 => "CR",
-            2 => "LF",
-            _ => "CRLF",
+            0 => "Windows (CR LF)",
+            1 => "Macintosh (CR)",
+            2 => "Unix (LF)",
+            _ => "Windows (CR LF)",
         }
     }
 
@@ -574,8 +576,28 @@ impl ScintillaEditor {
         (start, end)
     }
 
+    /// Returns the selection anchor and caret positions, preserving direction.
+    pub fn selection_anchor_caret(&self) -> (usize, usize) {
+        let anchor = self.ed.send(SCI_GETANCHOR, 0, 0).max(0) as usize;
+        let caret = self.ed.send(SCI_GETCURRENTPOS, 0, 0).max(0) as usize;
+        (anchor, caret)
+    }
+
+    /// Restores a selection saved by [`selection_anchor_caret`].
+    pub fn restore_selection(&self, anchor: usize, caret: usize) {
+        self.ed.send(SCI_SETSEL, anchor, caret as isize);
+        self.ed.send(SCI_SCROLLCARET, 0, 0);
+    }
+
     pub fn selected_text(&self) -> String {
         self.ed.selected_text()
+    }
+
+    /// Counts characters in `start..end` without copying the text out of Scintilla.
+    pub fn selection_char_count(&self, start: usize, end: usize) -> usize {
+        self.ed
+            .send(SCI_COUNTCHARACTERS, start, end as isize)
+            .max(0) as usize
     }
 
     pub fn select_range(&self, start: usize, end: usize) {
@@ -687,15 +709,16 @@ impl ScintillaEditor {
         self.ed.send(SCI_SETTARGETEND, end, 0);
     }
 
-    /// Replaces the current target range. Returns the number of bytes inserted.
-    pub fn replace_target(&self, replacement: &str, regex: bool) -> usize {
-        let Ok(text) = CString::new(replacement) else {
-            return 0;
-        };
+    /// Replaces the current target range. Returns the number of bytes inserted,
+    /// or `None` if `replacement` contains an interior NUL byte.
+    pub fn replace_target(&self, replacement: &str, regex: bool) -> Option<usize> {
+        let text = CString::new(replacement).ok()?;
         let message = if regex { SCI_REPLACETARGETRE } else { SCI_REPLACETARGET };
-        self.ed
-            .send(message, text.as_bytes().len(), text.as_ptr() as isize)
-            .max(0) as usize
+        Some(
+            self.ed
+                .send(message, text.as_bytes().len(), text.as_ptr() as isize)
+                .max(0) as usize,
+        )
     }
 
     pub fn target_end(&self) -> usize {
